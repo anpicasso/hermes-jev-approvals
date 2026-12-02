@@ -249,6 +249,31 @@ metadata. Batched usage aggregates input/output tokens only; other provider-spec
 usage fields are not combined. Custom headers and automatic endpoint/model limit
 detection are not implemented.
 
+### Cloudflare Workers AI — via AI Gateway
+
+Route the gateway's data-lane run URL through `base_url` and set the boolean switch
+`cf_workers_ai_run: true` in the plugin settings (it is a property of the endpoint, so it
+lives next to `key_env` in config.yaml). The plugin then speaks the data-lane dialect:
+flat `{state, questions}` body (model id comes from the URL path), a single `{state, result}`
+unwrap on the way back, and `cf-aig-collect-log: false` so AIG keeps one log entry per call:
+
+```yaml
+auxiliary:
+  approval:
+    provider: typesafe-jev
+    base_url: https://<your-aig-domain>/workers-ai/run/typesafe/jev
+
+plugins:
+  entries:
+    jev-approvals:
+      settings:
+        key_env: MY_AIG_TOKEN
+        cf_workers_ai_run: true
+```
+
+`CF_WORKERS_AI_RUN=1` in the environment works as an equivalent switch when the setting is
+absent. Unsetting both restores the native TypeSafe dialect.
+
 ## Decision log
 
 Each success or failure is appended to:
