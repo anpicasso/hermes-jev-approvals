@@ -274,6 +274,12 @@ plugins:
 `CF_WORKERS_AI_RUN=1` in the environment works as an equivalent switch when the setting is
 absent. Unsetting both restores the native TypeSafe dialect.
 
+Failure behaviour on this lane is deliberately conservative: a wrapped error response
+(`{state: "Error", result: {...}}` with no `answers` inside `result`) is passed through
+**unwrapped**, the caller finds no `answers` object, and the decision escalates — the
+same fail-closed direction as the native dialect. Only a `result` carrying a dict
+`answers` is unwrapped.
+
 ## Decision log
 
 Each success or failure is appended to:
