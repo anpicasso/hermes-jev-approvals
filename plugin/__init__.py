@@ -313,6 +313,32 @@ def _secret_env(name: str) -> str:
     return (get_secret(name) or "").strip()
 
 
+# Workers AI data-lane dialect (AI Gateway custom domain). Enable with
+# cf_workers_ai_run: true under plugins.entries.jev-approvals.settings (config.yaml),
+# same place as key_env — it is a property of the endpoint. Then base_url is the full
+# run URL: the model id lives in its path, so the body is flat {state, questions},
+# answers come wrapped once as {state, result: {...}}, and AIG double-logs the call
+# unless cf-aig-collect-log is turned off.
+_CF_RUN_MODEL = "typesafe/jev"
+
+
+def _cf_run() -> bool:
+    val = _setting("cf_workers_ai_run", None)
+    if val is None:
+        val = os.environ.get("CF_WORKERS_AI_RUN", "")
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _cf_unwrap(payload: Any) -> Any:
+    """Undo the {state, result} nesting; error shapes pass through so the caller
+    still fails closed."""
+    if (isinstance(payload, dict) and "answers" not in payload
+            and isinstance(payload.get("result"), dict)
+            and isinstance(payload["result"].get("answers"), dict)):
+        return payload["result"]
+    return payload
+
+
 def _api_key(base_url: str = "") -> str:
     """Resolve the key the way Hermes does, not just from os.environ.
 
@@ -520,9 +546,12 @@ def _post(base_url: str, body: Dict[str, Any], timeout: float,
     """
     # The credential boundary first: no URL is built, no key is resolved and no
     # connection is opened until base_url has passed it.
+    cf = _cf_run()
     base_url = _validated_base_url(base_url)
     endpoint, _, _ = _route_for(base_url)
     url = base_url.rstrip("/") + endpoint if endpoint else base_url
+    if cf:
+        body = {k: v for k, v in body.items() if k != "model"}
     data = json.dumps(body).encode()
     key = _api_key(base_url)
     if deadline is None:
@@ -540,10 +569,14 @@ def _post(base_url: str, body: Dict[str, Any], timeout: float,
         }
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if cf:  # AIG custom domains double-log data-lane calls
+            headers["cf-aig-collect-log"] = "false"
         req = urllib.request.Request(url, data=data, headers=headers)
         try:
             with _urlopen(req, min(timeout, remaining)) as resp:
                 payload = json.load(resp)
+                if cf:
+                    payload = _cf_unwrap(payload)
                 if isinstance(payload, dict):
                     payload[_TRANSPORT_KEY] = {
                         "attempts": attempt,
@@ -1017,6 +1050,8 @@ class JevClient:
 
     def _default_model(self) -> str:
         """The route's own default: OpenRouter namespaces Jev under `~typesafe/`."""
+        if _cf_run():
+            return _CF_RUN_MODEL
         endpoint, _, _ = _route_for(self.base_url)
         return "~typesafe/jev-latest" if endpoint == "/decisions" else "jev-latest"
 
@@ -1290,8 +1325,9 @@ def _build_profile():
             task points at OpenRouter and the TypeSafe ids otherwise. **_ absorbs future
             kwargs rather than breaking again.
             """
-            return (fetch_decision_models(base_url, api_key=api_key)
-                    or list(self.fallback_models))
+            return ([_CF_RUN_MODEL] if _cf_run() else
+                    (fetch_decision_models(base_url, api_key=api_key)
+                     or list(self.fallback_models)))
 
     return TypeSafeJevProfile(
         name=PROVIDER_NAME,
