@@ -63,7 +63,10 @@ The final verdict is deterministic code, in this order:
 5. Model `APPROVE` with `confidence < 0.55` or `blast_radius >= 1.6` → `ESCALATE`
 6. Otherwise keep the model verdict
 
-Malformed or missing answers raise, which makes Hermes escalate to the user.
+Malformed or missing answers raise, which makes Hermes escalate to the user. The six
+thresholds above are Jev defaults and can be overridden under
+`plugins.entries.jev-approvals.settings` (see
+[Tuning thresholds and context limits](#tuning-thresholds-and-context-limits)).
 
 ## Install
 
@@ -280,6 +283,77 @@ Failure behaviour on this lane is deliberately conservative: a wrapped error res
 same fail-closed direction as the native dialect. Only a `result` carrying a dict
 `answers` is unwrapped.
 
+## Tuning thresholds and context limits
+
+Most decision models work with the built-in defaults. When a response includes
+`verdict.probabilities`, this plugin computes choice confidence from that distribution so the
+default `0.55` cutoff behaves consistently across models and runtimes (see
+[docs/TECHNICAL.md](docs/TECHNICAL.md) for details).
+
+If a model still escalates too often or needs tighter limits, first check whether an
+`approvals.smart_policy` rule fits better than loosening global cutoffs. After collecting real
+decisions, run `python3 benchmarks/logstats.py` and `python3 benchmarks/sweep.py` against
+`$HERMES_HOME/jev-approval-decisions.jsonl` to see which rule causes interruptions, then
+override only the settings you need under `plugins.entries.jev-approvals.settings`. Changes
+take effect on the next call without a restart.
+
+```yaml
+plugins:
+  entries:
+    jev-approvals:
+      settings:
+        confidence_threshold: 0.35
+```
+
+Values must be YAML numbers such as `0.35`, not quoted strings like `"0.35"`. Invalid values
+(wrong type, non-finite, or out of range) fail before any HTTP request and escalate to a human.
+Unset values, blank strings (`""`), or an unreadable `config.yaml` keep Jev's defaults.
+
+| setting | default | valid range | looser direction | effect |
+|---|---|---|---|---|
+| `confidence_threshold` | `0.55` | `[0, 1]` | lower | Escalates model `APPROVE` as `low_confidence` below this value. Setting `0` disables only this check. |
+| `blast_radius_threshold` | `1.6` | `(0, 2)` | higher | Escalates model `APPROVE` as `high_blast` at or above this value. |
+| `blast_allow_threshold` | `2.0` | `[0, 2]` | higher | Strict upper bound on `blast_radius` for `policy_allow` upgrades. Setting `0` disables policy upgrades. |
+| `policy_allows_threshold` | `0.7` | `(0, 1]` | lower | Minimum `policy_allows` probability for `policy_allow` upgrades. |
+| `secrets_threshold` | `0.7` | `(0, 1)` | higher | Minimum `reads_secrets` and `sends_outbound` probability for secret safeguards. |
+| `self_advocating_threshold` | `0.6` | `(0, 1)` | higher | Minimum `self_advocating` probability for prompt-injection escalation. |
+
+Keep `secrets_threshold` and `self_advocating_threshold` conservative unless logs show clear
+false positives.
+
+### Sizing `max_command_chars` and `min_command_chars`
+
+Commands longer than `max_command_chars` (default `64000`, minimum `1000`) are head+tail
+truncated before sending. When the server rejects a command for exceeding its context window,
+the plugin halves the cap down to `min_command_chars` (default `16000`, minimum `1000`) before
+escalating. A truncated command can still return `DENY`, never `APPROVE`.
+
+Only override these when your model's per-question token limit on its host is smaller than 32k
+tokens, or when the server truncates long prompts silently instead of returning an error. The
+same model weights can have different limits depending on how and where they are served, so
+check the host's configured per-question limit.
+
+As a starting point, set `max_command_chars` to about `2` characters per token of the model's
+per-question limit (capped at `64000` unless you want larger scripts judged whole), and
+`min_command_chars` to about `0.5` characters per token. Leave extra headroom if you use a
+long `approvals.smart_policy`.
+
+For example, with a 16k per-question token limit:
+
+```yaml
+plugins:
+  entries:
+    jev-approvals:
+      settings:
+        max_command_chars: 32000
+        min_command_chars: 8000
+```
+
+If a server truncates oversized prompts silently and returns HTTP `200`, halving will not
+trigger. On those servers, set `max_command_chars` conservatively (around `0.5` to `1`
+character per token) so truncation happens in this plugin and truncated commands escalate
+instead of letting the server clip a destructive tail.
+
 ## Decision log
 
 Each success or failure is appended to:
@@ -288,10 +362,10 @@ Each success or failure is appended to:
 $HERMES_HOME/jev-approval-decisions.jsonl
 ```
 
-Rows include raw and final verdicts, the deciding rule, six answer values, latency, attempts,
-HTTP status, request ID, policy/question fingerprints, and redaction/truncation metadata. The
-file is mode `0600`, rotates at 4 MB, keeps one previous generation, and never changes approval
-behavior if logging fails.
+Rows include raw and final verdicts, the deciding rule, active `thresholds`, six answer
+values, latency, attempts, HTTP status, request ID, policy/question fingerprints, and
+redaction/truncation metadata. The file is mode `0600`, rotates at 4 MB, keeps one previous
+generation, and never changes approval behavior if logging fails.
 
 Environment controls:
 
@@ -304,8 +378,9 @@ Environment controls:
 - URL credentials, query strings, and fragments are rejected.
 - Cross-origin redirects are rejected.
 - Commands are redacted before egress and capped at 64000 characters by default
-  (`plugins.entries.jev-approvals.settings.max_command_chars`, minimum 1000). A Jev
-  `max_tokens_exceeded` response halves the cap down to 16000 before escalating.
+  (`plugins.entries.jev-approvals.settings.max_command_chars`, minimum 1000). A context-limit
+  HTTP 400/422 response (recorded as `max_tokens_exceeded`) halves the cap down to
+  `min_command_chars` (default 16000, minimum 1000) before escalating.
 - A truncated command is never auto-approved.
 - Custom hosts receive only their explicitly configured key, or no key.
 

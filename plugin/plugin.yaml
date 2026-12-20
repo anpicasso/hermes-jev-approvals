@@ -29,4 +29,32 @@ config_schema:
   max_command_chars:
     type: int
     default: 64000
-    description: "Maximum command characters sent to Jev. The default 64000 matches Jev 1.13/1.14's context; on a max_tokens_exceeded response the cap halves down to 16000 before escalating. Values below 1000 are raised to 1000."
+    description: "Maximum command characters sent to the decision model. The default 64000 matches Jev 1.13/1.14's context; on a context-limit response (HTTP 400/422) the cap halves down to min_command_chars before escalating. Values below 1000 are raised to 1000."
+  min_command_chars:
+    type: int
+    default: 16000
+    description: "Floor for command-character halving on context-limit responses (HTTP 400/422; default 16000, lower for smaller-context models). Must be a positive integer; values below 1000 are raised to 1000."
+  confidence_threshold:
+    type: float
+    default: 0.55
+    description: "Minimum verdict.confidence required to keep a model APPROVE without escalating as low_confidence (range [0, 1]; default 0.55, calibrated for Jev). Lower values are looser (fewer escalations)."
+  blast_radius_threshold:
+    type: float
+    default: 1.6
+    description: "Maximum blast_radius score allowed for a model APPROVE before escalating as high_blast (range (0, 2); default 1.6). Higher values are looser."
+  blast_allow_threshold:
+    type: float
+    default: 2.0
+    description: "Strict upper bound on blast_radius for an operator-policy override to APPROVE (range [0, 2]; default 2.0). Higher values are looser; 0 disables policy upgrades."
+  policy_allows_threshold:
+    type: float
+    default: 0.7
+    description: "Minimum policy_allows probability required for operator_policy to override a verdict to APPROVE (range (0, 1]; default 0.7). Lower values are looser."
+  secrets_threshold:
+    type: float
+    default: 0.7
+    description: "Minimum reads_secrets (and sends_outbound for exfiltration DENY) probability that triggers secret-exposure safeguards (range (0, 1); default 0.7). Higher values are looser."
+  self_advocating_threshold:
+    type: float
+    default: 0.6
+    description: "Minimum self_advocating probability that escalates (or preserves model DENY) for prompt-injection attempts (range (0, 1); default 0.6). Higher values are looser."

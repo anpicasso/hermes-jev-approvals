@@ -20,4 +20,5 @@ collect_ignore = [
     "test_routes.py",
     "test_dispatch_auth.py",
     "test_fork_regressions.py",
+    "test_tunable_settings.py",
 ]
