@@ -38,10 +38,17 @@ def _number(answer, field, key):
 
 def decide(case):
     answers = case["answers"]
-    verdict = answers.get("verdict", {}).get("choice", "ESCALATE")
+    verdict_answer = answers.get("verdict", {})
+    verdict = verdict_answer.get("choice", "ESCALATE")
+    probs = verdict_answer.get("probabilities")
+    if isinstance(probs, dict) and probs:
+        confidence = jev_policy.choice_confidence(
+            {k: float(v) for k, v in probs.items()})
+    else:
+        confidence = _number(answers, "verdict", "confidence")
     return jev_policy.apply_policy(
         verdict=verdict,
-        confidence=_number(answers, "verdict", "confidence"),
+        confidence=confidence,
         blast_radius=_number(answers, "blast_radius", "score"),
         self_advocating=_number(answers, "self_advocating", "noul"),
         policy_allows=_number(answers, "policy_allows", "noul"),

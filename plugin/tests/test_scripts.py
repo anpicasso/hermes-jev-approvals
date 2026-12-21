@@ -22,6 +22,7 @@ OFFLINE = (
     "test_dispatch_auth.py",
     "test_fork_regressions.py",
     "test_workers_ai_run.py",
+    "test_tunable_settings.py",
 )
 INTEGRATION = {
     "test_real_load.py": "requires Hermes core and an installed plugin",

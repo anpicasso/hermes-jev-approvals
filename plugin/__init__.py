@@ -105,7 +105,8 @@ _TYPESAFE_HOST = (urllib.parse.urlparse(DEFAULT_BASE_URL).hostname or "").lower(
 # exact. Start generous; on `400 max_tokens_exceeded` halve and resend, down to a floor that
 # fits even CJK (16k chars ~ 27k tokens). Long-context (262k) is deliberately not used: the
 # docs call it slower and less accurate, and these calls block a turn.
-# Override: plugins.entries.jev-approvals.settings.max_command_chars.
+# Override: plugins.entries.jev-approvals.settings.max_command_chars and
+# plugins.entries.jev-approvals.settings.min_command_chars.
 MAX_COMMAND_CHARS = 64000
 _MIN_COMMAND_CHARS = 16000
 _ELIDED = "\u2026[{n} chars elided]"
@@ -252,6 +253,9 @@ def _load_policy():
 
 
 _policy = _load_policy()
+
+# (plugin setting key, jev_policy.Thresholds field)
+_THRESHOLD_SETTINGS = tuple((f"{field}_threshold", field) for field in _policy.Thresholds._fields)
 
 
 def _setting(key: str, default: Any = None) -> Any:
@@ -588,10 +592,10 @@ def _post(base_url: str, body: Dict[str, Any], timeout: float,
             retryable = exc.code in _RETRY_STATUS or exc.code >= 500
             error_class = f"http_{exc.code}"
             hint = _http_hint(exc.code)
-            if exc.code == 400:
+            if exc.code in (400, 422):
                 try:
-                    if b"max_tokens_exceeded" in (exc.read(2048) or b""):
-                        error_class, hint = "max_tokens_exceeded", "(state over Jev context)"
+                    if _is_context_limit_error(exc.code, exc.read(2048) or b""):
+                        error_class, hint = "max_tokens_exceeded", "(state over model context)"
                 except Exception:
                     pass
             last = RuntimeError(f"{PROVIDER_NAME}: HTTP {exc.code} {hint}")
@@ -712,6 +716,26 @@ def _deadline_for(timeout: float) -> float:
     return time.monotonic() + min(_DEADLINE_S, max(timeout, 5.0))
 
 
+# Lowercase substrings matched on HTTP 400/422 error bodies across decision runtimes.
+# Keep error_class as "max_tokens_exceeded" for log and retry compatibility.
+_CONTEXT_LIMIT_MARKERS = (
+    b"max_tokens_exceeded",      # TypeSafe / aggregator-wrapped (400)
+    b"context_length_exceeded",  # OpenAI-compatible proxies (400)
+    b"maximum context length",   # standard / vLLM next-token servers (400)
+    b"exceeds max_model_len",    # vLLM slot-based decision strategy (400)
+    b"more than max_model_len",  # vLLM max_model_len wording variant (400)
+    b"prompt tokens exceed",     # vLLM prompt-limit wording variant (400)
+    b"the prompt must fit",      # vLLM prompt-fit wording variant (400)
+    b"tokens per question",      # /v1/systemone per-question rejection (400)
+    b"tokens, limit is",         # OneJev request/question validation (422)
+)
+
+
+def _is_context_limit_error(code: int, body: bytes) -> bool:
+    return code in (400, 422) and any(
+        marker in body.lower() for marker in _CONTEXT_LIMIT_MARKERS)
+
+
 def _http_hint(code: int) -> str:
     if 300 <= code < 400:
         return "(redirect refused: reach the endpoint directly — check base_url)"
@@ -804,6 +828,22 @@ def _redact(text: str) -> str:
     return _FLAG_RE.sub(r"\1[REDACTED]", out)
 
 
+def _thresholds():
+    """Resolve and validate policy threshold overrides at request time.
+
+    Never swallows ValueError: invalid settings must fail before any HTTP request so
+    Hermes escalates rather than silently falling back to Jev's defaults.
+    """
+    overrides: Dict[str, Any] = {}
+    for setting_key, field in _THRESHOLD_SETTINGS:
+        value = _setting(setting_key)
+        if value is not None:
+            overrides[field] = value
+    if not overrides:
+        return _policy.DEFAULT_THRESHOLDS
+    return _policy.thresholds_from_mapping(overrides)
+
+
 def _command_cap() -> int:
     """Configured char cap (an operator may go lower; 1000 keeps a cut meaningful)."""
     try:
@@ -811,6 +851,16 @@ def _command_cap() -> int:
     except (TypeError, ValueError):
         return MAX_COMMAND_CHARS
     return max(1000, value)
+
+
+def _min_command_cap() -> int:
+    """Configured floor for max_tokens_exceeded halving (minimum 1000 chars)."""
+    raw = _setting("min_command_chars")
+    if raw is None:
+        return _MIN_COMMAND_CHARS
+    if type(raw) is not int or raw <= 0:
+        raise ValueError("min_command_chars must be a positive integer")
+    return max(1000, raw)
 
 
 def _truncate(text: str, limit: int = MAX_COMMAND_CHARS) -> Tuple[str, bool]:
@@ -889,7 +939,7 @@ def _choice(answer: Dict[str, Any], where: str,
 
 
 def _probabilities(answer: Dict[str, Any], where: str, options: Tuple[str, ...],
-                   picked: Optional[str] = None) -> None:
+                   picked: Optional[str] = None) -> Optional[Dict[str, float]]:
     """Check an answer's distribution against the options it was asked with, if present.
 
     Not load-bearing for the verdict, so absent is allowed; present-but-contradictory is
@@ -898,7 +948,7 @@ def _probabilities(answer: Dict[str, Any], where: str, options: Tuple[str, ...],
     """
     raw = answer.get("probabilities")
     if raw is None:
-        return
+        return None
     if not isinstance(raw, dict) or set(raw) != set(options):
         raise RuntimeError(f"{PROVIDER_NAME}: {where}.probabilities are not the options "
                            f"asked ({', '.join(options)}): {str(raw)[:120]}; escalating")
@@ -911,6 +961,7 @@ def _probabilities(answer: Dict[str, Any], where: str, options: Tuple[str, ...],
     if picked is not None and values[picked] < max(values.values()) - _PROB_TOLERANCE:
         raise RuntimeError(f"{PROVIDER_NAME}: {where}.choice {picked!r} is not an argmax of "
                            f"its own probabilities {values}; escalating")
+    return values
 
 
 def _score(answers: Dict[str, Any], key: str = "blast_radius") -> float:
@@ -1003,7 +1054,7 @@ def _audit_row(*, route: str = "", model_requested: str = "") -> Dict[str, Any]:
         "route": route or None, "latency_ms": 0, "attempts": 0,
         "http_status": None, "request_id": None, "request_ids": None, "error_class": None,
         "error": None, "policy_version": _POLICY_VERSION, "policy_fp": None,
-        "has_policy": False, "questions_fp": _QUESTIONS_FP,
+        "has_policy": False, "questions_fp": _QUESTIONS_FP, "thresholds": None,
         "confidence": None, "blast_radius": None, "self_advocating": None,
         "policy_allows": None, "reads_secrets": None, "sends_outbound": None,
         "truncated": False, "flagged_as": None, "command": None,
@@ -1086,7 +1137,10 @@ class JevClient:
             redacted_command = _redact(command)
             safe_description = _redact(description)[:500] if description else ""
             cap = _command_cap()
+            min_cap = _min_command_cap()
             question_limit = _question_limit()
+            thresholds = _thresholds()
+            row["thresholds"] = thresholds._asdict()
             # One budget for the whole judgement: cap reductions must not each restart it.
             deadline = _deadline_for(timeout or self._timeout)
             prior_attempts = 0
@@ -1110,11 +1164,11 @@ class JevClient:
                     attempts = prior_attempts + int(getattr(exc, "attempts", 0) or 0)
                     setattr(exc, "attempts", attempts)
                     if (getattr(exc, "error_class", "") != "max_tokens_exceeded"
-                            or cap <= _MIN_COMMAND_CHARS):
+                            or cap <= min_cap):
                         raise
                     prior_attempts = attempts
-                    cap = max(_MIN_COMMAND_CHARS, cap // 2)
-                    logger.info("%s: command over Jev context, resending capped at %d chars",
+                    cap = max(min_cap, cap // 2)
+                    logger.info("%s: command over model context, resending capped at %d chars",
                                 PROVIDER_NAME, cap)
             if not isinstance(data, dict):
                 row["attempts"], row["http_status"] = prior_attempts + 1, 200
@@ -1140,9 +1194,12 @@ class JevClient:
                                    f"(got {str(verdict_answer)[:80]}); escalating")
             verdict = _choice(verdict_answer, "verdict", _VERDICT_OPTIONS) or "ESCALATE"
             raw_verdict = verdict
-            confidence = _finite(verdict_answer.get("confidence", 0.0),
-                                 "verdict.confidence")
-            _probabilities(verdict_answer, "verdict", _VERDICT_OPTIONS, picked=verdict)
+            provider_confidence = _finite(verdict_answer.get("confidence", 0.0),
+                                          "verdict.confidence")
+            verdict_probs = _probabilities(
+                verdict_answer, "verdict", _VERDICT_OPTIONS, picked=verdict)
+            confidence = (_policy.choice_confidence(verdict_probs)
+                          if verdict_probs is not None else provider_confidence)
             blast = _score(answers)
             advocating = _noul(answers, "self_advocating")
             policy_ok = _noul(answers, "policy_allows")
@@ -1150,12 +1207,13 @@ class JevClient:
             sends_outbound = _noul(answers, "sends_outbound")
 
             # The rule chain is `jev_policy.apply_policy` (pure, golden-tested; loaded at the
-            # top of this file). Order and thresholds there are versioned by _POLICY_VERSION.
+            # top of this file). Branch order and defaults are versioned by _POLICY_VERSION;
+            # individual cutoffs may be overridden via plugin settings.
             verdict, rule, reason = _policy.apply_policy(
                 verdict=verdict, confidence=confidence, blast_radius=blast,
                 self_advocating=advocating, policy_allows=policy_ok,
                 reads_secrets=reads_secrets, sends_outbound=sends_outbound,
-                has_policy=bool(policy), truncated=truncated)
+                has_policy=bool(policy), truncated=truncated, thresholds=thresholds)
 
             usage = data.get("usage", {})
             logger.info("%s %s [%s] (conf %.2f, blast %.2f, advocating %.2f, "

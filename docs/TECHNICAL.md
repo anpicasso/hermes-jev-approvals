@@ -107,7 +107,12 @@ Then policy in **code**, in this order:
 5. APPROVE with `confidence < 0.55` or `blast_radius >= 1.6` → ESCALATE
 
 Steps 1, 2, 3 and 5 only ever downgrade toward human review. Step 4 upgrades, but requires
-an explicit operator policy *and* a non-catastrophic blast radius.
+an explicit operator policy *and* a non-catastrophic blast radius. When `verdict.probabilities`
+is present, `confidence` in step 5 (and recorded in the audit log) is derived directly from
+the normalized distribution as `(K * p_max - 1) / (K - 1)`, falling back to the provider's
+`verdict.confidence` only when `probabilities` is omitted. That keeps the `confidence` cutoff
+invariant across `/v1/systemone` runtimes whose `confidence` formulas differ (for example,
+`p_max * label_mass` vs. rescaled peak).
 
 The original single-request benchmark averaged 347 ms across the 20-case suite,
 versus 439 ms when there were four questions. Jev answers independent questions in
@@ -155,10 +160,21 @@ rubric. A malformed response raises and therefore escalates instead of becoming 
 **Long commands are capped, and a truncated command is never auto-approved.** 64000 chars by
 default (`plugins.entries.jev-approvals.settings.max_command_chars`, minimum 1000), head+tail
 with an explicit `…[N chars elided]` marker so the model sees the cut rather than inferring a
-complete command, and tail-preserving so a payload cannot hide behind filler. If Jev answers
-`max_tokens_exceeded`, the cap halves down to 16000 and the request is resent; a verdict reached
+complete command, and tail-preserving so a payload cannot hide behind filler. If the provider
+answers a context-limit HTTP 400 or 422 response, the cap halves down to `min_command_chars`
+(default 16000, minimum 1000) and the request is resent. A verdict reached
 on a truncated command is downgraded to `ESCALATE` — from
 [`toolgate`](https://github.com/RiskAverseTech/toolgate).
+
+Context-limit detection matches HTTP `400` and `422` error bodies case-insensitively and
+records all of them as `error_class: "max_tokens_exceeded"` for compatibility. The matched
+markers cover TypeSafe and OpenRouter-wrapped `max_tokens_exceeded`, OpenAI-compatible
+`context_length_exceeded`, vLLM `maximum context length`, `exceeds max_model_len`,
+`more than max_model_len`, `prompt tokens exceed`, and `the prompt must fit`, `/v1/systemone`
+`tokens per question`, and OneJev HTTP `422` `tokens, limit is`. Command caps are not
+auto-derived from `/v1/models` because custom `base_url` endpoints have no implied `/models`
+URL, and providers disagree on schema and semantics. For example, OpenRouter reports a 262k
+long-context length for Jev rather than its 32k per-question limit.
 
 **Guardian inputs are preserved.** The independent live-sandbox study found that a literal
 `</command>` inside command data made the old non-greedy parser drop the harmful suffix, and
@@ -197,7 +213,10 @@ are the ones where it disagrees with `verdict`. `rule` names the branch that fir
 `http_status` and `request_id` come from the transport. `policy_fp` and `questions_fp` digest
 the operator policy and the question set — the policy text itself is never written — and
 `policy_version` moves when the rules do, so rows scored by different instruments cannot be
-pooled silently. `truncated` and `redacted` record what the model never saw.
+pooled silently. `thresholds` records the active cutoff values used for that decision (Jev
+defaults unless overridden via `plugins.entries.jev-approvals.settings`), so offline replay
+and sweeps stay faithful across tuned models. `truncated` and `redacted` record what the
+model never saw.
 
 A failed judgement leaves a row too, written before the exception is re-raised: `ok: false`,
 `error_class` (`http_429`, `timeout`, `network`, `bad_json`, `bad_answer`, …), the error text,
@@ -309,8 +328,10 @@ The OpenRouter filter is load-bearing: decision models are absent from the unfil
 - **Approvals only.** Set as a chat provider or any other auxiliary task, it raises rather
   than inventing text. That is deliberate.
 - **Thresholds were tuned by me, on my data**, and are not validated on held-out commands.
-  `0.6`, `0.7`, `0.55` and `1.6` are round numbers, not measured band midpoints. The decision
-  log now accumulates what would be needed to fix that.
+  `0.6`, `0.7`, `0.55` and `1.6` are round numbers, not measured band midpoints. All six
+  cutoffs can now be overridden via `plugins.entries.jev-approvals.settings` for other
+  decision models, and the decision log records the active `thresholds` on each row to
+  accumulate what is needed to calibrate them.
 - **`blast_radius >= 1.6` rests on less evidence than it looks.** The only public
   independent measurement of Jev's `Score` ordering
   ([`jev-orderby-bench`](https://github.com/yodablocks/jev-orderby-bench)) reports 0.143
